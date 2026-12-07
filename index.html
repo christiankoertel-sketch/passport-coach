@@ -107,6 +107,7 @@ button:disabled{opacity:.5;cursor:default}
 .filebox input{display:block;margin:12px auto 0;max-width:100%;color:var(--ink);font:500 14px var(--body)}
 .result-photo{align-self:center;width:70%;max-width:280px;border-radius:4px;border:1px solid var(--line);box-shadow:0 8px 30px #0002}
 .spec{font-variant-numeric:tabular-nums;font-size:13px;color:var(--muted);text-align:center}
+.paybox{display:grid;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r);padding:14px}
 details summary{cursor:pointer;font-weight:600;padding:8px 0}
 .rules{padding-left:18px;margin:8px 0 0;color:var(--muted);font-size:14px;display:grid;gap:6px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
@@ -128,12 +129,15 @@ details summary{cursor:pointer;font-weight:600;padding:8px 0}
     <li><span class="tick">✓</span><span>Live voice coaching: distance, the gap to the wall, head position, light and expression.</span></li>
     <li><span class="tick">✓</span><span>Takes the photo when everything is right, then crops it to DIA's exact digital file.</span></li>
     <li><span class="tick">✓</span><span>Private: your photo never leaves your phone.</span></li>
+    <li><span class="tick">✓</span><span>Free to take and check. <b>NZ$4.99</b> for the final files, and only once your photo passes.</span></li>
   </ul>
+  <div id="paidNotice" class="banner ok" hidden></div>
+  <button id="goPaid" hidden>Download my paid photo again</button>
   <div class="spacer"></div>
   <button id="goStart" class="btn-primary">Start</button>
   <button id="goPhoto" class="btn-ghost">I already have a photo</button>
   <p id="loadStatus" class="status">Getting the face checker ready…</p>
-  <p class="small muted" style="text-align:center">Free test version. Not a government service. DIA's own photo checker and a passport officer make the final call.</p>
+  <p class="small muted" style="text-align:center">Not a government service. DIA's own photo checker and a passport officer make the final call.</p>
 </main>
 
 <!-- 2. Setup -->
@@ -196,9 +200,17 @@ details summary{cursor:pointer;font-weight:600;padding:8px 0}
   <div id="resultBanner" class="banner"></div>
   <img id="resultImg" class="result-photo" alt="Your cropped passport photo">
   <div class="spec" id="resultSpec"></div>
-  <button id="saveBtn" class="btn-primary">Save photo</button>
+  <div id="payBox" class="paybox">
+    <button id="payBtn" class="btn-primary">Get my photo · NZ$4.99</button>
+    <p class="small muted" id="payNote">One payment, no subscription. You get the full-size digital file for the online passport form, plus a 6×4 print sheet of six 35×45 mm photos for a paper form. Pay by card, Apple Pay or Google Pay through Stripe. Your photo stays on this phone; only the payment goes to Stripe.</p>
+  </div>
+  <div id="unlockedBox" hidden>
+    <button id="saveBtn" class="btn-primary">Save digital photo</button>
+    <button id="savePrint">Save print sheet (6×4)</button>
+  </div>
   <button id="retake">Retake</button>
   <p class="small muted" id="saveNote">Before you apply, run it through DIA's online photo checker on passports.govt.nz. Send it to yourself at actual size, as messaging apps shrink photos.</p>
+  <p class="small muted" id="printNote" hidden>Print sheet: print at 6×4 inches (10×15 cm), actual size, on glossy photo paper at a photo kiosk or chemist. Cut out two photos. Don't use an inkjet printer or matte paper.</p>
   <details>
     <summary>All checks</summary>
     <div id="checksResult"><ul class="checks" id="checks"></ul></div>
@@ -437,8 +449,28 @@ function speak(text, force){
   lastSaid=text; lastSaidAt=now;
 }
 
-/* ---------- Output file ---------- */
-let outBlob=null;
+/* ---------- Payment settings ---------- */
+// Stripe Payment Link. Empty = payments not switched on yet (the pay button says so).
+// In Stripe, set the link's "After payment" redirect to: <this page's address>?paid={CHECKOUT_SESSION_ID}
+const PAY_LINK = "";
+const PRICE_TEXT = "NZ$4.99";
+const TEST_PAYMENTS = PAY_LINK.includes("/test_");   // a Stripe test-mode link accepts cs_test_ sessions only
+
+/* ---------- Local storage (on this phone only) ---------- */
+function idb(){ return new Promise((ok,no)=>{ const r=indexedDB.open("photo-coach",1); r.onupgradeneeded=()=>r.result.createObjectStore("kv"); r.onsuccess=()=>ok(r.result); r.onerror=()=>no(r.error); }); }
+async function kv(mode, key, val){
+  const db=await idb();
+  return new Promise((ok,no)=>{
+    const tx=db.transaction("kv", mode==="get"?"readonly":"readwrite"), st=tx.objectStore("kv");
+    const r= mode==="get" ? st.get(key) : mode==="set" ? st.put(val,key) : st.delete(key);
+    tx.oncomplete=()=>ok(r.result); tx.onerror=()=>no(tx.error);
+  });
+}
+const KEEP_MS=30*24*3600*1000;   // a paid photo can be downloaded again on this phone for 30 days
+
+/* ---------- Output files ---------- */
+let cur=null;   // {blob, print, outW, outH, spec, bannerClass, bannerText, checks}
+async function toJpeg(c, q){ return new Promise(r=>c.toBlob(r,"image/jpeg",q)); }
 async function makeFile(src, W, H, crop){
   let outH=Math.round(crop.h), outW=Math.round(crop.w);
   if(outH<1200){ outH=1200; outW=900; }
@@ -446,44 +478,135 @@ async function makeFile(src, W, H, crop){
   const c=document.createElement("canvas"); c.width=outW; c.height=outH;
   const x=c.getContext("2d"); x.imageSmoothingQuality="high";
   x.drawImage(src, crop.x, crop.y, crop.w, crop.h, 0, 0, outW, outH);
-  let q=0.92, blob=await new Promise(r=>c.toBlob(r,"image/jpeg",q));
-  if(blob.size<250*1024){ blob=await new Promise(r=>c.toBlob(r,"image/jpeg",0.99)); }
-  while(blob.size>5*1024*1024 && q>0.5){ q-=0.08; blob=await new Promise(r=>c.toBlob(r,"image/jpeg",q)); }
-  return {blob, outW, outH, upscaled: crop.h<1200};
+  let q=0.92, blob=await toJpeg(c,q);
+  if(blob.size<250*1024){ blob=await toJpeg(c,0.99); }
+  while(blob.size>5*1024*1024 && q>0.5){ q-=0.08; blob=await toJpeg(c,q); }
+  return {blob, outW, outH, upscaled: crop.h<1200, canvas:c};
+}
+// 6x4 inch sheet at 300 dpi (1800 x 1200 px) with six 35 x 45 mm photos and light cut lines
+async function makePrintSheet(src, W, H, crop){
+  let h=crop.h, w=h*35/45; const cx=crop.x+crop.w/2;
+  const maxW=2*Math.min(cx, W-cx); if(w>maxW){ w=maxW; h=w*45/35; }
+  const x0=cx-w/2, y0=Math.max(0, Math.min(H-h, crop.y+(crop.h-h)/2));
+  const PW=413, PH=531, S=document.createElement("canvas"); S.width=1800; S.height=1200;
+  const g=S.getContext("2d"); g.fillStyle="#fff"; g.fillRect(0,0,1800,1200); g.imageSmoothingQuality="high";
+  const gx=(1800-3*PW)/4, gy=(1200-2*PH)/3;
+  g.strokeStyle="#c8c8c8"; g.lineWidth=1;
+  for(let r=0;r<2;r++) for(let k=0;k<3;k++){
+    const px=Math.round(gx+k*(PW+gx)), py=Math.round(gy+r*(PH+gy));
+    g.drawImage(src, x0, y0, w, h, px, py, PW, PH);
+    g.strokeRect(px-0.5, py-0.5, PW+1, PH+1);
+  }
+  return toJpeg(S, 0.95);
+}
+// Small watermarked preview: the person can see the result before paying
+function makePreview(full){
+  const c=document.createElement("canvas"); c.width=360; c.height=480;
+  const g=c.getContext("2d"); g.drawImage(full,0,0,360,480);
+  g.save(); g.translate(180,240); g.rotate(-Math.PI/6);
+  g.font="700 30px Inter, system-ui, sans-serif"; g.textAlign="center";
+  g.fillStyle="rgba(255,255,255,.55)"; g.strokeStyle="rgba(0,0,0,.25)"; g.lineWidth=1;
+  for(let i=-4;i<=4;i++){ const t="PREVIEW · NOT FOR USE"; g.fillText(t,0,i*70); g.strokeText(t,0,i*70); }
+  g.restore();
+  return c.toDataURL("image/jpeg",0.8);
+}
+function setBanner(cls, text){ const b=$("resultBanner"); b.className="banner "+cls; b.textContent=text; }
+function showLocked(){
+  $("payBox").hidden=false; $("unlockedBox").hidden=true; $("printNote").hidden=true;
+  const bad=blocking(cur.checks);
+  const pb=$("payBtn");
+  if(bad.length){ pb.disabled=true; pb.textContent="Fix the red checks first"; $("payNote").textContent="You only pay once your photo passes. Retake it, or choose a different photo."; }
+  else if(!PAY_LINK){ pb.disabled=true; pb.textContent="Payments open soon"; }
+  else { pb.disabled=false; pb.textContent=`Get my photo · ${PRICE_TEXT}`; }
+  $("saveNote").textContent="This preview is low resolution and watermarked. The full files unlock after payment.";
+}
+function showUnlocked(){
+  $("payBox").hidden=true; $("unlockedBox").hidden=false; $("printNote").hidden=false;
+  $("resultImg").hidden=false; $("resultImg").src=URL.createObjectURL(cur.blob);
+  $("resultSpec").textContent=cur.spec;
+  $("saveNote").textContent="Paid, thank you. Save both files now. Before you apply, run the digital photo through DIA's free online photo checker on passports.govt.nz. Send it to yourself at actual size, as messaging apps shrink photos.";
 }
 async function showResult(src, W, H, analysis){
   const bad=blocking(analysis.checks);
-    const b=$("resultBanner");
   if(!analysis.crop || bad.some(c=>c.id==="frame"||c.id==="face")){
-    b.className="banner bad"; b.textContent="This photo can't be cropped to the passport layout. Fix the red checks and try again.";
-    $("resultImg").hidden=true; $("saveBtn").disabled=true; $("resultSpec").textContent=""; outBlob=null; return;
+    setBanner("bad","This photo can't be cropped to the passport layout. Fix the red checks and try again.");
+    $("resultImg").hidden=true; $("resultSpec").textContent=""; $("payBox").hidden=true; $("unlockedBox").hidden=true; cur=null; return;
   }
-  const f=await makeFile(src,W,H,analysis.crop); outBlob=f.blob;
-  $("resultImg").hidden=false; $("resultImg").src=URL.createObjectURL(f.blob); $("saveBtn").disabled=false;
-  $("resultSpec").textContent=`JPG · ${f.outW} × ${f.outH} px · 3:4 · ${(f.blob.size/1024).toFixed(0)} KB`;
-  if(bad.length){ b.className="banner bad"; b.textContent=`${bad.length} check${bad.length>1?"s":""} failed: ${bad.map(c=>c.label.toLowerCase()).join(", ")}. DIA may reject this photo.`; }
-  else if(f.upscaled){ b.className="banner warn"; b.textContent="All checks passed, but the photo was enlarged to reach 1200 px tall, so it may look soft. A sharper original is safer."; }
-  else { b.className="banner ok"; b.textContent="All checks passed. This file matches DIA's technical rules."; }
+  const f=await makeFile(src,W,H,analysis.crop);
+  const print=await makePrintSheet(src,W,H,analysis.crop);
+  cur={blob:f.blob, print, outW:f.outW, outH:f.outH, checks:analysis.checks,
+    spec:`JPG · ${f.outW} × ${f.outH} px · 3:4 · ${(f.blob.size/1024).toFixed(0)} KB`};
+  if(bad.length) setBanner("bad", `${bad.length} check${bad.length>1?"s":""} failed: ${bad.map(c=>c.label.toLowerCase()).join(", ")}. DIA may reject this photo.`);
+  else if(f.upscaled) setBanner("warn","All checks passed, but the photo was enlarged to reach 1200 px tall, so it may look soft. A sharper original is safer.");
+  else setBanner("ok","All checks passed. This file matches DIA's technical rules.");
+  $("resultImg").hidden=false; $("resultImg").src=makePreview(f.canvas);
+  $("resultSpec").textContent=`Full file after payment: ${f.outW} × ${f.outH} px JPG, plus a 6×4 print sheet`;
+  // A payment that arrived without a photo on this phone (e.g. a different browser) unlocks the next passing photo
+  const credit=await kv("get","credit").catch(()=>null);
+  if(credit && !bad.length){ await kv("del","credit"); await unlock(credit); return; }
+  showLocked();
 }
-$("saveBtn").onclick=async()=>{
-  if(!outBlob) return;
-  const name=`passport-photo-${new Date().toISOString().slice(0,10)}.jpg`;
-  if(!window.claude){
-    const a=document.createElement("a"); a.href=URL.createObjectURL(outBlob); a.download=name; document.body.append(a); a.click(); a.remove();
-    $("saveNote").textContent="Saved to your downloads. On iPhone you can also press and hold the photo and choose Save to Photos.";
+async function unlock(sessionId){
+  cur.paid=sessionId; cur.at=Date.now();
+  try{ await kv("set","paid",{file:await cur.blob.arrayBuffer(), print:await cur.print.arrayBuffer(), spec:cur.spec, at:cur.at, sid:sessionId}); }catch(e){}
+  setBanner("ok","Paid. Your full-size photo and print sheet are ready.");
+  showUnlocked();
+}
+function newOrderId(){ return (crypto.randomUUID?crypto.randomUUID():String(Date.now())+Math.random().toString(16).slice(2)).replace(/-/g,"").slice(0,20); }
+$("payBtn").onclick=async()=>{
+  if(!cur || !PAY_LINK || blocking(cur.checks).length) return;
+  $("payBtn").disabled=true; $("payBtn").textContent="Opening secure payment…";
+  const order=newOrderId();
+  try{
+    await kv("set","pending",{order, at:Date.now(), file:await cur.blob.arrayBuffer(), print:await cur.print.arrayBuffer(), spec:cur.spec, checks:cur.checks});
+  }catch(e){
+    $("payBtn").disabled=false; $("payBtn").textContent=`Get my photo · ${PRICE_TEXT}`;
+    $("payNote").textContent="This browser won't let the app keep your photo while you pay (private browsing?). Open the page in normal Safari or Chrome and try again.";
     return;
   }
-  try{
-    const dl=await claude.use("downloads");
-    if(!dl) throw {code:"unavailable"};
-    await dl.save({filename:name, data:outBlob});
-    $("saveNote").textContent="Saved. Before you apply, run it through DIA's own online photo checker on passports.govt.nz.";
-  }catch(e){
-    if(e?.code==="declined") return;
-    $("saveNote").textContent="Saving isn't available in this view. Press and hold the photo above to save it to your phone.";
-  }
+  location.href = PAY_LINK + (PAY_LINK.includes("?")?"&":"?") + "client_reference_id=" + order;
 };
-$("retake").onclick=()=>{ outBlob=null; if(stream){ view("vCam"); running=true; phase="check"; greenSince=0; } else view("vPhoto"); };
+async function saveBlob(blob, name){
+  const a=document.createElement("a"); a.href=URL.createObjectURL(blob); a.download=name; document.body.append(a); a.click(); a.remove();
+}
+const day=()=>new Date().toISOString().slice(0,10);
+$("saveBtn").onclick=async()=>{
+  if(!cur?.paid) return;
+  await saveBlob(cur.blob, `passport-photo-${day()}.jpg`);
+  $("saveNote").textContent="Saved to your downloads. On iPhone you can also press and hold the photo and choose Save to Photos. Then run it through DIA's free online photo checker before you apply.";
+};
+$("savePrint").onclick=async()=>{ if(cur?.paid) await saveBlob(cur.print, `passport-photo-print-6x4-${day()}.jpg`); };
+$("retake").onclick=()=>{ cur=null; if(stream){ view("vCam"); running=true; phase="check"; greenSince=0; } else view("vPhoto"); };
+
+/* ---------- Coming back from Stripe ---------- */
+function restore(rec){
+  cur={blob:new Blob([rec.file],{type:"image/jpeg"}), print:new Blob([rec.print],{type:"image/jpeg"}), spec:rec.spec, checks:rec.checks||[], paid:rec.sid, at:rec.at};
+}
+async function afterPayment(){
+  const sid=new URLSearchParams(location.search).get("paid");
+  if(sid!==null) history.replaceState(null,"",location.pathname);
+  const valid = sid && (TEST_PAYMENTS ? /^cs_test_[A-Za-z0-9]{10,}$/ : /^cs_live_[A-Za-z0-9]{10,}$/).test(sid);
+  let paid=await kv("get","paid").catch(()=>null);
+  if(paid && Date.now()-paid.at>KEEP_MS){ await kv("del","paid").catch(()=>{}); paid=null; }
+  if(valid){
+    const pend=await kv("get","pending").catch(()=>null);
+    if(pend && Date.now()-pend.at<KEEP_MS){
+      await kv("del","pending").catch(()=>{});
+      restore({...pend, sid, at:Date.now()});
+      await kv("set","paid",{file:pend.file, print:pend.print, spec:pend.spec, checks:pend.checks, at:cur.at, sid}).catch(()=>{});
+      renderChecks(cur.checks); view("vResult");
+      setBanner("ok","Paid, thank you. Your full-size photo and print sheet are ready.");
+      showUnlocked(); return;
+    }
+    if(!paid || paid.sid!==sid){
+      await kv("set","credit",sid).catch(()=>{});
+      $("paidNotice").hidden=false;
+      $("paidNotice").textContent="Payment received, thank you. We couldn't find your photo in this browser, so your next photo that passes the checks unlocks at no charge.";
+    }
+  }
+  if(paid){ $("goPaid").hidden=false; $("goPaid").onclick=()=>{ restore(paid); renderChecks(cur.checks); view("vResult"); setBanner("ok","Your paid photo. Save it again if you need to."); showUnlocked(); }; }
+}
+afterPayment();
 
 /* ---------- EXIF: lens focal length (35 mm equivalent) and original size ---------- */
 function readExif(buf){
